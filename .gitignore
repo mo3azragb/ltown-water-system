@@ -3,5 +3,4 @@
 .venv/
 venv/
 simulation/sim_output/
-*.pt
 !model/raw_sensor_columns.json
