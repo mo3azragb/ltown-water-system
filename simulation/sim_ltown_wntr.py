@@ -1,175 +1,207 @@
 import argparse
 import json
 import os
+import sys
 import time
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import wntr
 
+ROOT = str(Path(__file__).resolve().parent.parent)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
-def parse_sensors_from_inp(inp_path: str):
-    press_sensors, flow_sensors, tank_sensors, amr_nodes = [], [], [], []
-    section = None
+ROOT_DIR = ROOT
+SIM_DIR = os.path.dirname(os.path.abspath(__file__))
 
-    with open(inp_path, "r", encoding="utf-8", errors="ignore") as f:
-        for raw in f:
-            line = raw.strip()
-            if not line or line.startswith(";"):
-                continue
-            if line.startswith("[") and line.endswith("]"):
-                section = line.upper()
-                continue
+MODEL_DIR = os.environ.get("LTOWN_MODEL_DIR", os.path.join(ROOT_DIR, "model"))
+MAP_PATH = os.environ.get("LTOWN_MAP_PATH", os.path.join(ROOT_DIR, "map", "ltown_map.json"))
+DEFAULT_INP = os.path.join(SIM_DIR, "L-TOWN.inp")
+DEFAULT_OUT_DIR = os.path.join(SIM_DIR, "sim_output")
 
-            parts = line.split(";", 1)
-            tokens = parts[0].split()
-            if not tokens:
-                continue
-            obj_id = tokens[0]
-            comment = parts[1].upper() if len(parts) > 1 else ""
-
-            if section == "[JUNCTIONS]":
-                if "PRESSURE SENSOR" in comment:
-                    press_sensors.append(obj_id)
-                if "AMR" in comment:
-                    amr_nodes.append(obj_id)
-            elif section in ("[PIPES]", "[PUMPS]", "[VALVES]"):
-                if "FLOW SENSOR" in comment:
-                    flow_sensors.append(obj_id)
-            elif section == "[TANKS]":
-                tank_sensors.append(obj_id)
-
-    return {
-        "pressures": press_sensors,
-        "flows": flow_sensors,
-        "levels": tank_sensors,
-        "amr": amr_nodes,
-    }
+LEAK_THRESHOLD_M3H = 50.0
 
 
-def save_battledim_csv(df: pd.DataFrame, path: str, sep=";", decimal=","):
+def load_sensors(model_dir: str = MODEL_DIR) -> dict:
+    """Exactly the sensors the model was trained on."""
+    sensors_path = os.path.join(model_dir, "raw_sensor_columns.json")
+    if not os.path.exists(sensors_path):
+        raise FileNotFoundError(
+            f"Missing {sensors_path}. Extract it from cnn_lstm_attention_bundle.pt or set LTOWN_MODEL_DIR."
+        )
+    with open(sensors_path, encoding="utf-8") as f:
+        cols = json.load(f)
+    return {k: [c[2:] for c in v] for k, v in cols.items()}
+
+
+def save_csv(df: pd.DataFrame, path: str) -> None:
     out = df.copy()
     out.index = out.index.strftime("%Y-%m-%d %H:%M:%S")
     out.index.name = "Timestamp"
-    out.to_csv(path, sep=sep, decimal=decimal)
+    out.to_csv(path, sep=";", decimal=",")
+
+
+def require(names, available, what: str) -> None:
+    missing = [n for n in names if n not in available]
+    if missing:
+        raise ValueError(f"{what} missing from network: {missing[:10]} (total {len(missing)})")
+
+
+def _compute_tank_levels(results, wn, tank_names) -> pd.DataFrame:
+    """Tank water level = head - elevation (matches tank sensors L_*)."""
+    head_df = results.node["head"]
+    data = {}
+    for t in tank_names:
+        if t not in head_df.columns:
+            raise ValueError(f"Tank '{t}' missing from WNTR head results")
+        elev = float(wn.get_node(t).elevation)
+        data[t] = head_df[t].to_numpy() - elev
+    return pd.DataFrame(data, index=head_df.index)
 
 
 def simulate_random_run(
-    inp_path: str = "L-TOWN.inp",
-    out_dir: str = "sim_output",
-    days: int = 3,
-    timestep_sec: int = 300,
-    leak_prob: float = 0.9,
+    inp_path: str = DEFAULT_INP,
+    out_dir: str = DEFAULT_OUT_DIR,
+    days: int = 10,
+    leak_prob: float = 0.5,
+    model_dir: str = MODEL_DIR,
+    map_path: str = MAP_PATH,
+    seed=None,
 ):
+    if days < 9:
+        raise ValueError("days must be >= 9: the model needs 7 days of history")
     os.makedirs(out_dir, exist_ok=True)
 
-    seed = int(time.time_ns() % 2**31)
+    seed = int(time.time_ns() % 2**31) if seed is None else int(seed)
     rng = np.random.default_rng(seed)
+    step = 300
 
     wn = wntr.network.WaterNetworkModel(inp_path)
-    sensors = parse_sensors_from_inp(inp_path)
+    s = load_sensors(model_dir)
+    require(s["pressures"], wn.node_name_list, "pressure sensors")
+    require(s["flows"], wn.link_name_list, "flow sensors")
+    require(s["levels"], wn.tank_name_list, "tanks")
+    require(s["demands"], wn.node_name_list, "AMR nodes")
 
-    wn.options.time.duration = int(days * 24 * 3600)
-    wn.options.time.hydraulic_timestep = timestep_sec
-    wn.options.time.report_timestep = timestep_sec
+    wn.options.time.duration = days * 86400
+    wn.options.time.hydraulic_timestep = step
+    wn.options.time.report_timestep = step
 
-    has_leak = bool(rng.random() < leak_prob)
-    if has_leak:
-        candidates = [c for c in sensors["pressures"] if c in wn.node_name_list]
-        if not candidates:
-            candidates = list(wn.node_name_list)
-        leak_node = str(rng.choice(candidates))
-        leak_area_m2 = float(rng.uniform(0.001, 0.006))
+    truth = {"has_leak": bool(rng.random() < leak_prob), "pipe_id": None}
+    leak_node = None
 
-        max_hours = days * 24.0
-        leak_start_hour = float(rng.uniform(6.0, max(12.0, max_hours * 0.5)))
-        leak_end_hour = float(min(max_hours, leak_start_hour + rng.uniform(12.0, 36.0)))
+    if truth["has_leak"]:
+        pipes = [p for p in wn.pipe_name_list if p not in s["flows"]]
+        if os.path.exists(map_path):
+            with open(map_path, encoding="utf-8") as f:
+                map_pipes = set(json.load(f).get("pipes", {}).keys())
+            pipes = [p for p in pipes if p in map_pipes]
+            if not pipes:
+                raise ValueError("No pipe IDs in the map match the network file")
 
+        pipe = str(rng.choice(pipes))
+        leak_node = "LEAK_NODE"
+        wn = wntr.morph.split_pipe(wn, pipe, "LEAK_PIPE_B", leak_node)
+
+        diameter = float(rng.uniform(0.03, 0.045))
+        area = np.pi * diameter**2 / 4.0
+        start = int(rng.uniform(7.5, days - 1) * 86400) // step * step
         wn.get_node(leak_node).add_leak(
             wn,
-            area=leak_area_m2,
-            start_time=int(leak_start_hour * 3600),
-            end_time=int(leak_end_hour * 3600),
+            area=area,
+            start_time=start,
+            end_time=days * 86400 + step,
+        )
+        truth.update(
+            pipe_id=pipe,
+            leak_node=leak_node,
+            diameter_m=diameter,
+            start_hour=start / 3600.0,
         )
 
-    sim = wntr.sim.EpanetSimulator(wn)
-    results = sim.run_sim()
+    res = wntr.sim.WNTRSimulator(wn).run_sim()
+    idx = pd.Timestamp("2026-01-01") + pd.to_timedelta(res.node["pressure"].index, unit="s")
+    idx = pd.DatetimeIndex(idx, name="Timestamp")
 
-    start_ts = pd.Timestamp("2026-01-01 00:00:00")
-    sec_index = results.node["pressure"].index.to_numpy()
-    dt_idx = pd.DatetimeIndex(
-        [start_ts + pd.Timedelta(seconds=int(s)) for s in sec_index],
-        name="Timestamp",
-    )
+    def frame(table, cols, factor=1.0):
+        out = table[cols] * factor
+        out.index = idx
+        return out
 
-    noise_std_p = float(rng.uniform(0.08, 0.25))
-    noise_rel_f = float(rng.uniform(0.01, 0.04))
-    noise_std_l = float(rng.uniform(0.01, 0.05))
+    p = frame(res.node["pressure"], s["pressures"]) + rng.normal(0.0, 0.01, (len(idx), len(s["pressures"])))
+    f = frame(res.link["flowrate"], s["flows"], 3600.0) * (1.0 + rng.normal(0.0, 0.005, (len(idx), len(s["flows"]))))
 
-    p_all = results.node["pressure"].copy()
-    p_all.index = dt_idx
-    p_cols = [c for c in sensors["pressures"] if c in p_all.columns] or p_all.columns[:33].tolist()
-    pressures = p_all[p_cols].copy() + rng.normal(0.0, noise_std_p, size=(len(dt_idx), len(p_cols)))
+    lv_raw = _compute_tank_levels(res, wn, s["levels"])
+    lv_raw.index = idx
+    lv = lv_raw + rng.normal(0.0, 0.01, lv_raw.shape)
 
-    f_all = results.link["flowrate"].copy() * 3600.0
-    f_all.index = dt_idx
-    f_cols = [c for c in sensors["flows"] if c in f_all.columns] or f_all.columns[:3].tolist()
-    flows = f_all[f_cols].copy() * (1.0 + rng.normal(0.0, noise_rel_f, size=(len(dt_idx), len(f_cols))))
+    d = frame(res.node["demand"], s["demands"], 3_600_000.0).clip(lower=0.0)
 
-    t_cols = [c for c in sensors["levels"] if c in results.node["head"].columns]
-    levels = pd.DataFrame(index=dt_idx)
-    for t in t_cols:
-        elev = wn.get_node(t).elevation
-        levels[t] = results.node["head"][t].to_numpy() - elev
-    levels += rng.normal(0.0, noise_std_l, size=levels.shape)
+    if leak_node and "leak_demand" in res.node and leak_node in res.node["leak_demand"].columns:
+        max_leak_m3h = float((res.node["leak_demand"][leak_node] * 3600.0).max())
+        last_leak_m3h = float(res.node["leak_demand"][leak_node].iloc[-1] * 3600.0)
+    else:
+        max_leak_m3h = 0.0
+        last_leak_m3h = 0.0
 
-    d_all = results.node["demand"].copy() * 3600.0
-    d_all.index = dt_idx
-    d_cols = [c for c in sensors["amr"] if c in d_all.columns] or p_cols
-    demands = d_all[d_cols].clip(lower=0.0)
+    truth["leak_flow_m3h"] = last_leak_m3h
+    truth["max_leak_flow_m3h"] = max_leak_m3h
+    truth["label_leak"] = bool(max_leak_m3h > LEAK_THRESHOLD_M3H)
 
     prefix = f"rand_{seed}"
-    save_battledim_csv(pressures, os.path.join(out_dir, f"{prefix}_SCADA_Pressures.csv"))
-    save_battledim_csv(flows, os.path.join(out_dir, f"{prefix}_SCADA_Flows.csv"))
-    save_battledim_csv(levels, os.path.join(out_dir, f"{prefix}_SCADA_Levels.csv"))
-    save_battledim_csv(demands, os.path.join(out_dir, f"{prefix}_SCADA_Demands.csv"))
+    for name, df in [("Pressures", p), ("Flows", f), ("Levels", lv), ("Demands", d)]:
+        save_csv(df, os.path.join(out_dir, f"{prefix}_SCADA_{name}.csv"))
 
-    rand_idx = int(rng.integers(0, len(dt_idx)))
-    t = dt_idx[rand_idx]
+    with open(os.path.join(out_dir, f"{prefix}_truth.json"), "w", encoding="utf-8") as fh:
+        json.dump(truth, fh, indent=2)
 
-    model_input = {
-        "timestamp": t.strftime("%Y-%m-%d %H:%M:%S"),
-        "pressures": {f"P_{k}": round(float(v), 4) for k, v in pressures.loc[t].items()},
-        "flows": {f"F_{k}": round(float(v), 4) for k, v in flows.loc[t].items()},
-        "levels": {f"L_{k}": round(float(v), 4) for k, v in levels.loc[t].items()},
-        "demands": {f"D_{k}": round(float(v), 4) for k, v in demands.loc[t].items()},
+    latest = {
+        "timestamp": str(idx[-1]),
+        "pipe_id": truth["pipe_id"],
     }
+    for key, pre, df in [
+        ("pressures", "P_", p),
+        ("flows", "F_", f),
+        ("levels", "L_", lv),
+        ("demands", "D_", d),
+    ]:
+        latest[key] = {pre + k: round(float(v), 4) for k, v in df.iloc[-1].items()}
 
-    input_path = os.path.join(out_dir, "latest_reading_input.json")
-    with open(input_path, "w", encoding="utf-8") as f:
-        json.dump(model_input, f, indent=2)
+    with open(os.path.join(out_dir, "latest_reading_input.json"), "w", encoding="utf-8") as fh:
+        json.dump(latest, fh, indent=2)
 
-    print(json.dumps({
-        "timestamp": model_input["timestamp"],
-        "pressures": dict(list(model_input["pressures"].items())[:5]),
-        "flows": model_input["flows"],
-        "levels": model_input["levels"],
-        "saved_to": input_path,
-    }, indent=2))
-
-    return model_input
+    return prefix, truth
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--inp", default="L-TOWN.inp")
-    ap.add_argument("--out-dir", default="sim_output")
-    ap.add_argument("--days", type=int, default=3)
+    ap.add_argument("--inp", default=DEFAULT_INP)
+    ap.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
+    ap.add_argument("--days", type=int, default=10)
     ap.add_argument("--leak-prob", type=float, default=0.5)
-    args = ap.parse_args()
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--full-json", action="store_true", help="Print full latest reading JSON")
+    a = ap.parse_args()
 
-    simulate_random_run(
-        inp_path=args.inp,
-        out_dir=args.out_dir,
-        days=args.days,
-        leak_prob=args.leak_prob,
-    )
+    prefix, _ = simulate_random_run(a.inp, a.out_dir, a.days, a.leak_prob, seed=a.seed)
+    with open(os.path.join(a.out_dir, "latest_reading_input.json"), encoding="utf-8") as fh:
+        reading = json.load(fh)
+
+    if a.full_json:
+        reading.pop("demands", None)
+        print(json.dumps(reading, indent=2))
+    else:
+        pressures = list(reading.get("pressures", {}).values())
+        p_avg = round(sum(pressures) / len(pressures), 2) if pressures else None
+        summary = {
+            "prefix": prefix,
+            "timestamp": reading.get("timestamp"),
+            "pipe_id": reading.get("pipe_id"),
+            "levels": reading.get("levels", {}),
+            "flows": reading.get("flows", {}),
+            "pressures_count": len(pressures),
+            "pressures_avg": p_avg,
+        }
+        print(json.dumps(summary, indent=2))
+
